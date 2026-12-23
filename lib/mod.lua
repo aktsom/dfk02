@@ -219,13 +219,11 @@ m.enc = function(n, d)
   elseif n == 3 then
     if sel == 1 then
       if k3_held then
-        -- Protected reset: Hold K3 + turn E3 on Mode to reset all keys in current mode to Mom
         local target = active_behaviors()
         for i = 1, 17 do target[i] = 1 end
         for i = 0, 16 do toggle_states[i] = false end
         state.last_msg = "ALL KEYS RESET TO MOM"
       else
-        -- Safe mode switch: preserves all per-key actions
         state.mode = util.clamp(state.mode + d, 1, 2)
         for i = 0, 16 do toggle_states[i] = false end
         sel = util.clamp(sel, 1, (state.mode == 2) and 6 or 4)
@@ -308,3 +306,19 @@ m.redraw = function()
     screen.text_right(r[2])
   end
 
+  screen.level(10)
+  screen.move(0, 62)
+  screen.text(state.last_msg)
+
+  screen.update()
+end
+
+m.init = function()
+  mod.menu.is_open = true
+end
+
+m.deinit = function()
+  mod.menu.is_open = false
+end
+
+mod.menu.register(mod.this_name, m)
