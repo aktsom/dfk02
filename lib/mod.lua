@@ -136,7 +136,9 @@ local function send_midi(idx, active)
     end
   end
 
-  if midi.vports[state.port] and midi.vports[state.port].event then
+  if _norns.midi.event then
+    _norns.midi.event(state.port, msg)
+  elseif midi.vports[state.port] and midi.vports[state.port].event then
     midi.vports[state.port].event(msg)
   end
 end
