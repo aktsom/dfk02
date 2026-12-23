@@ -22,20 +22,27 @@ local scale_names = {
   "Whole Tone"
 }
 
+local function make_default_behaviors()
+  local t = {}
+  for i = 1, 17 do t[i] = 1 end
+  return t
+end
+
 local state = {
-  preset = 1,     -- 1 = Param Map, 2 = Note Trigger, 3 = Custom
+  mode = 1,             -- 1 = CC Map, 2 = Note Trig
   ch = 1,
   port = 1,
-  mode = 1,       -- 1 = CC, 2 = Note
-  behavior = 1,   -- 1 = Momentary, 2 = Toggle
-  base = 20,      -- Starting CC (in CC mode)
-  root = 1,       -- 1..12 (C..B)
-  octave = 2,     -- -1..7 (Oct 2 = MIDI 36 / C2)
-  scale = 1,      -- Index in scale_names
+  cc_behaviors = make_default_behaviors(),   -- 1 = Mom, 2 = Toggle, 3 = Alt CC
+  note_behaviors = make_default_behaviors(), -- 1 = Mom, 2 = Toggle
+  base = 20,            -- Starting CC (in CC mode)
+  root = 1,             -- 1..12 (C..B)
+  octave = 2,           -- -1..7 (Oct 2 = MIDI 36 / C2)
+  scale = 1,            -- Index in scale_names
   vel = 100,
   last_msg = "READY"
 }
 
+local selected_key = 1
 local toggle_states = {}
 local active_notes = {}
 for i = 0, 16 do
@@ -67,7 +74,6 @@ local code_to_key = {
 local scale_notes = {}
 
 local function get_root_midi()
-  -- Standard MIDI note calculation: C-1 = 0, C0 = 12, C2 = 36, C3 = 48
   return util.clamp(((state.octave + 1) * 12) + (state.root - 1), 0, 108)
 end
 
@@ -90,56 +96,65 @@ local function load_config()
       end
     end
   end
-  rebuild_scale()
-end
-
-local function apply_preset(p)
-  state.preset = p
-  if p == 1 then
-    state.mode = 1
-    state.behavior = 1
-    state.base = 20
-  elseif p == 2 then
-    state.mode = 2
-    state.behavior = 1
-    state.root = 1    -- C
-    state.octave = 2  -- Octave 2 (C2 / MIDI 36)
-    state.scale = 1   -- Chromatic
-    state.vel = 100
-    rebuild_scale()
+  if type(state.cc_behaviors) ~= "table" then state.cc_behaviors = make_default_behaviors() end
+  if type(state.note_behaviors) ~= "table" then state.note_behaviors = make_default_behaviors() end
+  for i = 1, 17 do
+    if state.cc_behaviors[i] == nil then state.cc_behaviors[i] = 1 end
+    if state.note_behaviors[i] == nil then state.note_behaviors[i] = 1 end
   end
-  for i = 0, 16 do toggle_states[i] = false end
+  rebuild_scale()
 end
 
 load_config()
 
-local function send_midi(idx, active)
-  local msg
+local function active_behaviors()
+  return (state.mode == 1) and state.cc_behaviors or state.note_behaviors
+end
+
+local function has_alt_cc()
+  for i = 1, 17 do
+    if state.cc_behaviors[i] == 3 then return true end
+  end
+  return false
+end
+
+local function dispatch_midi(msg)
+  if _norns.midi.event then
+    _norns.midi.event(state.port, msg)
+  elseif midi.vports[state.port] and midi.vports[state.port].event then
+    midi.vports[state.port].event(msg)
+  end
+end
+
+local function send_midi(idx, active, alt_step)
+  local beh = active_behaviors()[idx + 1] or 1
   if state.mode == 1 then
-    local num = util.clamp(state.base + idx, 0, 127)
-    local val = active and 127 or 0
-    msg = midi.to_data({type = "cc", cc = num, val = val, ch = state.ch})
-    state.last_msg = string.format("KEY %02d  >  CC %d [%d]", idx + 1, num, val)
+    if beh == 3 then
+      local offset = alt_step and 17 or 0
+      local num = util.clamp(state.base + idx + offset, 0, 127)
+      dispatch_midi(midi.to_data({type = "cc", cc = num, val = 127, ch = state.ch}))
+      dispatch_midi(midi.to_data({type = "cc", cc = num, val = 0, ch = state.ch}))
+      state.last_msg = string.format("KEY %02d (%s) > CC %d", idx + 1, alt_step and "B" or "A", num)
+    else
+      local num = util.clamp(state.base + idx, 0, 127)
+      local val = active and 127 or 0
+      dispatch_midi(midi.to_data({type = "cc", cc = num, val = val, ch = state.ch}))
+      state.last_msg = string.format("KEY %02d  >  CC %d [%d]", idx + 1, num, val)
+    end
   else
     if active then
       local note = util.clamp(scale_notes[idx + 1] or (get_root_midi() + idx), 0, 127)
       active_notes[idx] = note
-      msg = midi.to_data({type = "note_on", note = note, vel = state.vel, ch = state.ch})
+      dispatch_midi(midi.to_data({type = "note_on", note = note, vel = state.vel, ch = state.ch}))
       local note_name = musicutil.note_num_to_name(note, true)
       state.last_msg = string.format("KEY %02d  >  %s (%d)", idx + 1, note_name, note)
     else
       local note = active_notes[idx] or util.clamp(scale_notes[idx + 1] or (get_root_midi() + idx), 0, 127)
       active_notes[idx] = nil
-      msg = midi.to_data({type = "note_off", note = note, vel = 0, ch = state.ch})
+      dispatch_midi(midi.to_data({type = "note_off", note = note, vel = 0, ch = state.ch}))
       local note_name = musicutil.note_num_to_name(note, true)
       state.last_msg = string.format("KEY %02d  >  %s OFF", idx + 1, note_name)
     end
-  end
-
-  if _norns.midi.event then
-    _norns.midi.event(state.port, msg)
-  elseif midi.vports[state.port] and midi.vports[state.port].event then
-    midi.vports[state.port].event(msg)
   end
 end
 
@@ -150,12 +165,23 @@ mod.hook.register("system_post_startup", "dfk02_midi_bridge", function()
       local idx = code_to_key[ev_code]
       if idx ~= nil then
         if value == 1 or value == 0 then
-          if state.behavior == 1 then
-            send_midi(idx, value == 1)
-          else
+          if value == 1 then
+            selected_key = idx + 1
+          end
+          local beh = active_behaviors()[idx + 1] or 1
+          if state.mode == 2 and beh == 3 then beh = 1 end
+
+          if beh == 1 then
+            send_midi(idx, value == 1, false)
+          elseif beh == 2 then
             if value == 1 then
               toggle_states[idx] = not toggle_states[idx]
-              send_midi(idx, toggle_states[idx])
+              send_midi(idx, toggle_states[idx], false)
+            end
+          elseif beh == 3 then
+            if value == 1 then
+              send_midi(idx, true, toggle_states[idx])
+              toggle_states[idx] = not toggle_states[idx]
             end
           end
           if mod.menu.is_open then mod.menu.redraw() end
@@ -192,9 +218,18 @@ m.enc = function(n, d)
     sel = util.clamp(sel + d, 1, max_items)
   elseif n == 3 then
     if sel == 1 then
-      local next_p = util.clamp(state.preset + d, 1, 2)
-      apply_preset(next_p)
-      sel = util.clamp(sel, 1, (state.mode == 2) and 6 or 4)
+      if k3_held then
+        -- Protected reset: Hold K3 + turn E3 on Mode to reset all keys in current mode to Mom
+        local target = active_behaviors()
+        for i = 1, 17 do target[i] = 1 end
+        for i = 0, 16 do toggle_states[i] = false end
+        state.last_msg = "ALL KEYS RESET TO MOM"
+      else
+        -- Safe mode switch: preserves all per-key actions
+        state.mode = util.clamp(state.mode + d, 1, 2)
+        for i = 0, 16 do toggle_states[i] = false end
+        sel = util.clamp(sel, 1, (state.mode == 2) and 6 or 4)
+      end
     elseif sel == 2 then
       if k3_held then
         state.port = util.clamp(state.port + d, 1, 16)
@@ -202,29 +237,32 @@ m.enc = function(n, d)
         state.ch = util.clamp(state.ch + d, 1, 16)
       end
     elseif sel == 3 then
-      state.behavior = util.clamp(state.behavior + d, 1, 2)
-      for i = 0, 16 do toggle_states[i] = false end
-      state.preset = 3
+      if k3_held then
+        selected_key = ((selected_key - 1 + d) % 17) + 1
+      else
+        local max_beh = (state.mode == 1) and 3 or 2
+        local target = active_behaviors()
+        local cur = target[selected_key] or 1
+        target[selected_key] = util.clamp(cur + d, 1, max_beh)
+        toggle_states[selected_key - 1] = false
+      end
     elseif sel == 4 then
       if state.mode == 1 then
-        state.base = util.clamp(state.base + d, 0, 111)
+        local max_base = has_alt_cc() and 94 or 111
+        state.base = util.clamp(state.base + d, 0, max_base)
       else
         if k3_held then
           state.octave = util.clamp(state.octave + d, -1, 7)
         else
-          -- Wrap cleanly through C..B
           state.root = ((state.root - 1 + d) % 12) + 1
         end
         rebuild_scale()
       end
-      state.preset = 3
     elseif sel == 5 and state.mode == 2 then
       state.scale = util.clamp(state.scale + d, 1, #scale_names)
       rebuild_scale()
-      state.preset = 3
     elseif sel == 6 and state.mode == 2 then
       state.vel = util.clamp(state.vel + d, 1, 127)
-      state.preset = 3
     end
     save_config()
   end
@@ -239,17 +277,21 @@ m.redraw = function()
   screen.text("DFK02")
   screen.level(4)
   screen.move(127, 8)
-  screen.text_right(state.mode == 1 and "CC MODE" or "NOTE MODE")
+  screen.text_right(state.mode == 1 and "CC MAP" or "NOTE TRIG")
 
-  local preset_names = {"Param Map", "Note Trigger", "Custom"}
+  local beh_names = {"Mom", "Toggle", "Alt CC"}
+  local cur_beh = active_behaviors()[selected_key] or 1
+  if state.mode == 2 and cur_beh == 3 then cur_beh = 1 end
+
   local rows = {
-    {"Preset", preset_names[state.preset]},
+    {"Mode", state.mode == 1 and "CC Map" or "Note Trig"},
     {"Ch / Port", string.format("%d / %d", state.ch, state.port)},
-    {"Action", state.behavior == 1 and "Momentary" or "Toggle"},
+    {"Key Action", string.format("K%02d: %s", selected_key, beh_names[cur_beh])},
   }
 
   if state.mode == 1 then
-    table.insert(rows, {"Range", string.format("%d - %d", state.base, state.base + 16)})
+    local span = has_alt_cc() and 33 or 16
+    table.insert(rows, {"Range", string.format("%d - %d", state.base, state.base + span)})
   else
     table.insert(rows, {"Root / Oct", string.format("%s / %d", note_names[state.root], state.octave)})
     table.insert(rows, {"Scale", scale_names[state.scale]})
@@ -266,19 +308,3 @@ m.redraw = function()
     screen.text_right(r[2])
   end
 
-  screen.level(10)
-  screen.move(0, 62)
-  screen.text(state.last_msg)
-
-  screen.update()
-end
-
-m.init = function()
-  mod.menu.is_open = true
-end
-
-m.deinit = function()
-  mod.menu.is_open = false
-end
-
-mod.menu.register(mod.this_name, m)
